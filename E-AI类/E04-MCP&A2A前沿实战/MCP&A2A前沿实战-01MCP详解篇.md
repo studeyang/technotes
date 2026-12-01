@@ -481,17 +481,88 @@ Client 把我们的内部资料文档传给 MCP 服务器，并调用服务器�
 
 上节课我们完成了快速搭建MCP RAG服务，这节课我们继续进行协议实战，感受一下A2A的协议用法。
 
-**A2A Demo的设计实现**
+下面我将给你展示一个通过 A2A 协议搭建的智能体平台。
 
-从整体架构上看，一个A2A 系统由以下主要组件构成：
+1. 用户发送指令到本地 Agent。用户在浏览器端发出指令后，前端会将该请求传给 Host Agent，由它负责解析用户意图、拆解具体子任务，并且并行触发多个 Remote Agent；
+2. 每个 Remote Agent 通过 A2A Client 将子任务封装为标准的 JSON-RPC 请求，发送给远端对应的 A2A Server;
+3. A2A Server 调用各自擅长的智能体模块（如 LangGraph Agent 负责外汇兑换、Google ADK Agent 负责报销收据、Crew AI Agent 负责根据文字内容来生成图片等）执行并返回结果；
+4. 最后，Host Agent 汇总并格式化各路反馈，一并呈现给用户，实现多智能体的分工协作与能力互补。
 
+![image-20261201222021497](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/image-20261201222021497.png)
+
+**A2A Demo 的设计实现**
+
+从整体架构上看，一个 A2A 系统由以下主要组件构成：
+
+- Server: 提供 HTTP 接口让其他代理/客户端访问。
+- Skill: 代理可执行的具体能力。
+- Task Manager: 处理任务流和状态管理。
 - Agent Card: 代理的身份标识和能力声明。
 
-- Skill: 代理可执行的具体能力。
+而在这些关键组件实现的基础之上，还需要为 Demo 应用创建 UI，并注册服务，还要通过一系列的通信机制让外部 Agent 和 Host Agent（本地Agent）能够相互对话，进行能力的发现。
 
-- Task Manager: 处理任务流和状态管理。
+1、Server
 
-- Server: 提供HTTP接口让其他代理/客户端访问。
+文件 demo/ui/main.py 中通过 FastAPI 启动后端服务，并用 Mesop 框架组织前端页面。
+
+![图片](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/82893992d51b47c14e872ce6162b49e6.png)
+
+2、Host Agent
+
+系统内部其实是有一个名叫 Host Agent 的简单智能体负责和我们对话。
+
+![图片](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/b47a5a18907d694656689bb2e8c752d1.png)
+
+3、A2A Server
+
+进入agents/langgraph 目录，然后通过 `uv run .` 命令把这个 Agent 服务跑起来。—— 这是一个专门负责汇率计算的 Agent，能够实时的访问各种国家的货币汇率信息。
+
+接下来，我们可以在应用中添加这个 Currency Agent 了！
+
+![图片](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/391cae91b753cbe2c9c864d171606ae5.png)
+
+HostAgent 通过 remote\_agent\_connection.py 维护与每个远程 Agent 的连接和能力卡片（AgentCard）—— 这也是 A2A 协议的核心交互机制。
+
+AgentCard 负责定义代理的元数据（名称、描述、URL、版本等），声明支持的输入/输出模态（如文本、图像等）同时列出代理提供的技能清单（skill），其目的是让你的代理能够被发现，并让其他系统知道如何与它交互。这是实现“代理之间互相通信”（Agent-to-Agent）的基础。
+
+```python
+agent_card = AgentCard(
+    name='Currency Agent',
+    description='Helps with exchange rates for currencies',
+    url=f'http://{host}:{port}/',
+    version='1.0.0',
+    defaultInputModes=CurrencyAgent.SUPPORTED_CONTENT_TYPES,
+    defaultOutputModes=CurrencyAgent.SUPPORTED_CONTENT_TYPES,
+    capabilities=capabilities,
+    skills=[skill],
+)
+```
+
+A2AServer 则是 A2A 的协议服务端实现，其中的 Task Manager 负责任务生命周期管理，状态追踪和更新（WORKING、COMPLETED、ERROR等），处理同步/异步请求（on\_send\_task 和 on\_send\_task\_subscribe），生成适当的响应格式以及错误处理和恢复。
+
+```python
+server = A2AServer(
+      agent_card=agent_card,
+      task_manager=AgentTaskManager(
+          agent=CurrencyAgent(),
+          notification_sender_auth=notification_sender_auth,
+      ),
+      host=host,
+      port=port,
+  )
+```
+
+这样，langgraph 目录下的 Agent 就成为了一个标准的 A2A 协议远程 Agent，具备独立服务能力和能力自描述。
+
+4、A2A Client
+
+文件 demo/ui/service/client/client.py 中的 ConversationClient 类封装了与远程 Agent 的 HTTP 通信，所有请求都以 JSON-RPC 格式发送。
+
+重新开始对话，你就能发现，这时候 Host Agent 遇到货币兑换这样的难题就不会再捉襟见肘了。
+
+![图片](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/3506bd3c3ee61b218f105f67c4567eaa.png)
+
+**总结一下**
 
 在具体实现上：
 
