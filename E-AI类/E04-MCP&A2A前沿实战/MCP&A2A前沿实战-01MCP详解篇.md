@@ -576,6 +576,8 @@ server = A2AServer(
 
 # 06｜底层架构（上）：MCP 协议层（Protocol layer）详解
 
+> mcp Java 版 SDK 版本号：v2.2.0
+
 在传统的大模型应用中，模型本身只能被动地接收输入、产生输出，要让它调用外部工具或访问自定义的上下文，就需要在代码里逐条写好 API 调用、认证、错误处理的逻辑，既繁琐又难以维护。
 
 MCP（Model Context Protocol）的初衷，就是将这些“上下文管理”和“工具调用”能力抽象成一个标准化的通信协议，让大模型应用只需关注“我想用什么资源”，由专门的 MCP 服务端来真正执行调用、管理状态、返回结果。
@@ -594,57 +596,212 @@ MCP（Model Context Protocol）的初衷，就是将这些“上下文管理”�
 2. 正常通信：Client/Server 可双向发起 Request–Response（同步调用）或单向 Notification（异步事件），大模型应用只需按需调用 Client 的接口；
 3. 优雅收尾：通信完成后，任意一端可调用 close() 或因底层通道断开而触发连接关闭。
 
-下面就请你跟随我的思路，一起来探讨协议层的核心实现——BaseSession、ClientSession 和 ServerSession 这三个基础类，看看它们如何携手将 JSON-RPC 2.0 打造成 MCP 的“通信引擎”。
+Client 和 Server 之间可以传递下列类型的 MCP 消息类型：
 
-**通过 BaseSession 类实现底层协议层 (Protocol layer)**
+1. Request：期待收到响应。
+2. Result：请求成功的响应。
+3. Error：请求失败时返回。
+4. Notification：单向消息，无需响应。
 
-BaseSession 类承担了对所有 JSON-RPC 消息的统一管理与生命周期控制。它将“发送请求、等待响应”“发出单向通知”“接收并分发对端消息”这些通用逻辑全部封装，派生类（客户端或服务端的 Session）只需关注「收到请求／通知后如何处理」或「要发送哪些高层类型化消息」。
+下面就请你跟随我的思路，一起来探讨协议层的核心实现——`McpSession`、`McpClientSession` 和 `McpServerSession`，看看它们如何携手将 JSON-RPC 2.0 打造成 MCP 的"通信引擎"。
 
-BaseSession 类的伪代码如下（这里的伪代码只是一个简单示意，完整代码可以参考mcp/shared/session.py或 [这里](https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/shared/session.py)）。
+**通过 McpSession 类实现底层协议层 (Protocol layer)**
 
-```python
-class Session(BaseSession[RequestT, NotificationT, ResultT]):
-    async def send_request(
-        self,
-        request: RequestT,
-        result_type: type[Result]
-    ) -> Result:
-        """发送请求并等待响应。若响应包含错误，则抛出 McpError。"""
-        # 请求发送和响应处理逻辑
+协议层负责消息的封装、请求/响应关联，以及高级通信模式的实现。承担这一职责的是 `io.modelcontextprotocol.spec.McpSession` 接口及其两个实现类。源码路径：
 
-    async def send_notification(
-        self,
-        notification: NotificationT
-    ) -> None:
-        """发送无需响应的单向通知。"""
-        # 通知发送逻辑
+- `mcp-core/src/main/java/io/modelcontextprotocol/spec/McpSession.java`
+- `mcp-core/src/main/java/io/modelcontextprotocol/spec/McpClientSession.java`
+- `mcp-core/src/main/java/io/modelcontextprotocol/spec/McpServerSession.java`
 
-    async def _received_request(
-        self,
-        responder: RequestResponder[ReceiveRequestT, ResultT]
-    ) -> None:
-        """处理对方发来的请求。"""
-        # 收到请求后的业务处理
+McpSession 类的代码如下。
 
-    async def _received_notification(
-        self,
-        notification: ReceiveNotificationT
-    ) -> None:
-        """处理对方发来的通知。"""
-        # 收到通知后的业务处理
+```java
+package io.modelcontextprotocol.spec;
+
+import io.modelcontextprotocol.json.TypeRef;
+import reactor.core.publisher.Mono;
+
+public interface McpSession {
+
+    /** 发请求并期待 T 类型响应；用 TypeRef 保留泛型信息。 */
+    <T> Mono<T> sendRequest(String method, Object requestParams, TypeRef<T> typeRef);
+
+    /** 发送无参通知，fire-and-forget。 */
+    default Mono<Void> sendNotification(String method) {
+        return sendNotification(method, null);
+    }
+
+    /** 发送带参通知。 */
+    Mono<Void> sendNotification(String method, Object params);
+
+    /** 优雅关闭：让挂起的 Mono 以错误结束，再释放传输层。 */
+    Mono<Void> closeGracefully();
+
+    /** 立即关闭。 */
+    void close();
+}
 ```
 
-**ClientSession，ServerSession类的上层实现**
+**McpClientSession 的上层实现**
 
-我们再来看 [client/session.py](https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/client/session.py) 和 [server/session.py](https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/server/session.py) 两个文件，是如何“填充”这一骨架，把 MCP 协议真正落地成可用的客户端与服务端逻辑的。
+- 核心属性
 
-![图片](https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/202610201948414.png)
+```java
+public class McpClientSession implements McpSession {
+
+    private final Duration requestTimeout;                 // 会话级超时
+    private final McpClientTransport transport;            // 对应 _read_stream / _write_stream
+
+    // 对应 _response_streams：id -> 等待响应的 MonoSink
+    private final ConcurrentHashMap<Object, MonoSink<McpSchema.JSONRPCResponse>>
+            pendingResponses = new ConcurrentHashMap<>();
+
+    // 对应 _received_request 钩子：按 method 名注册的处理函数
+    private final ConcurrentHashMap<String, RequestHandler> requestHandlers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, NotificationHandler> notificationHandlers = new ConcurrentHashMap<>();
+
+    private final String sessionPrefix = UUID.randomUUID().toString().substring(0, 8);
+    private final AtomicLong requestCounter = new AtomicLong(0);   // 对应 _request_id
+
+    @FunctionalInterface
+    public interface RequestHandler { Mono<Object> handle(Object params); }
+    @FunctionalInterface
+    public interface NotificationHandler { Mono<Void> handle(Object params); }
+}
+```
+
+- 发送请求：sendRequest()
+
+这是官方 `McpClientSession.sendRequest` 的简化版：
+
+```java
+@Override
+public <T> Mono<T> sendRequest(String method, Object requestParams, TypeRef<T> typeRef) {
+    // 1. 生成唯一请求 ID
+    String requestId = generateRequestId();
+
+    // 2~4. 注册等待中的 sink，构造 JSONRPCRequest 并交给传输层发出
+    return Mono.deferContextual(ctx -> Mono.create(sink -> {
+        pendingResponses.put(requestId, sink);                          // 2
+        var jsonrpcRequest = new McpSchema.JSONRPCRequest(method, requestId, requestParams); // 3
+        transport.sendMessage(jsonrpcRequest).contextWrite(ctx)         // 4
+                .subscribe(v -> {}, error -> {
+                    pendingResponses.remove(requestId);
+                    sink.error(error);
+                });
+    }))
+    // 5. 超时（异常由 Reactor 抛 TimeoutException）
+    .timeout(requestTimeout)
+    // 6. 错误/结果分流 + 用 TypeRef 反序列化
+    .handle((jsonRpcResponse, delivered) -> {
+        if (jsonRpcResponse.error() != null) {
+            delivered.error(new McpError(jsonRpcResponse.error()));     // Error → McpError
+        } else if (typeRef.getType().equals(Void.class)) {
+            delivered.complete();
+        } else {
+            delivered.next(transport.unmarshalFrom(jsonRpcResponse.result(), typeRef));
+        }
+    });
+    // 7. 清理：pendingResponses 在 handle(...) 收到响应时已 remove；
+    //    发送失败时在上面的 subscribe error 回调里 remove。
+}
+```
+
+- 发送响应
+
+响应的构造和发送内联在 `handleIncomingRequest` 的反应式链里：
+
+```java
+private Mono<McpSchema.JSONRPCResponse> handleIncomingRequest(
+        McpSchema.JSONRPCRequest request, McpTransportContext transportContext) {
+    return Mono.defer(() -> {
+        Mono<Object> resultMono;
+        if (McpSchema.METHOD_INITIALIZE.equals(request.method())) {
+            // 握手请求：走 initRequestHandler
+            var initRequest = transport.unmarshalFrom(request.params(), new TypeRef<>() { });
+            state.lazySet(STATE_INITIALIZING);
+            init(initRequest.capabilities(), initRequest.clientInfo());
+            resultMono = initRequestHandler.handle(initRequest);
+        } else {
+            // 普通请求：按 method 名查 handler
+            var handler = requestHandlers.get(request.method());
+            if (handler == null) {
+                return Mono.just(McpSchema.JSONRPCResponse.error(request.id(),
+                        new McpSchema.JSONRPCResponse.JSONRPCError(
+                                McpSchema.ErrorCodes.METHOD_NOT_FOUND, "Method not found: " + request.method(), null)));
+            }
+            resultMono = exchangeSink.asMono()
+                    .flatMap(exchange -> handler.handle(copyExchange(exchange, transportContext), request.params()));
+        }
+        return resultMono
+                .map(result -> McpSchema.JSONRPCResponse.result(request.id(), result))   // 成功 → Result
+                .onErrorResume(error -> Mono.just(McpSchema.JSONRPCResponse.error(
+                        request.id(), toJsonRpcError(request, error))));                 // 失败 → Error
+    });
+}
+```
+
+随后由调用方 `handle(message)` 用 `.flatMap(transport::sendMessage)` 写回传输层。
+
+- 发送通知：sendNotification()
+
+```java
+@Override
+public Mono<Void> sendNotification(String method, Object params) {
+    var jsonrpcNotification = new McpSchema.JSONRPCNotification(method, params);
+    return transport.sendMessage(jsonrpcNotification);   // 无 id，不等待响应
+}
+```
+
+`McpSchema.JSONRPCNotification(method, params)` 天然没有 id；进度通知关联到某次调用，靠的是通知参数里的 `progressToken`。
+
+- 消息接收循环：`handle(JSONRPCMessage)` 
+
+Java 版没有独立的 `receiveLoop()` 方法，而是在构造时把 `this::handle` 挂到传输层的入站流上：
+
+```java
+this.transport.connect(mono -> mono.doOnNext(this::handle))
+        .transform(connectHook)
+        .subscribe(ignored -> { }, error -> logger.warn("Client failed during connect", error));
+```
+
+`handle(...)` 内部按消息类型分流——这段就是 Python `_receive_loop()` 的等价物：
+
+```java
+private void handle(McpSchema.JSONRPCMessage message) {
+    if (message instanceof McpSchema.JSONRPCResponse response) {
+        // 按 id 找到等待者，唤醒它（对应 Python 的写入 _response_streams）
+        var sink = pendingResponses.remove(response.id());
+        if (sink != null) sink.success(response);
+        else logger.warn("Unexpected response for unknown id {}", response.id());
+
+    } else if (message instanceof McpSchema.JSONRPCRequest request) {
+        // 收到请求 → 查 handler → 回响应
+        handleIncomingRequest(request)
+                .onErrorResume(error -> Mono.just(McpSchema.JSONRPCResponse.error(
+                        request.id(), toJsonRpcError(request, error))))
+                .flatMap(transport::sendMessage)
+                .subscribe();
+
+    } else if (message instanceof McpSchema.JSONRPCNotification notification) {
+        // 收到通知 → 查 notificationHandlers，无需回包
+        handleIncomingNotification(notification).onErrorComplete(...).subscribe();
+
+    } else {
+        logger.warn("Received unknown message type: {}", message);
+    }
+}
+```
 
 - 客户端 (ClientSession) 如何“完成”协议设计
 
-在 ClientSession 中，初始化阶段通过构造函数将下游的读写流、超时设置以及各类回调（包括取样、列出根目录、日志和通用消息处理）注入会话实例。
+`McpClientSession` 是框架内部件，用户不直接实例化。开发者面对的是 `McpClient.sync(transport)` / `McpClient.async(transport)` 构建出的 `McpSyncClient` / `McpAsyncClient`。
 
-调用 initialize() 时，客户端首先向服务端发送一个 initialize 请求，并在收到 InitializeResult 后，再发出一条 InitializedNotification 通知，让握手完成。
+初始化流程：Builder 构建客户端 → `client.initialize()` 发 `initialize` 请求 → 收到 `InitializeResult` 后发 `InitializedNotification` → 进入可用状态。这一整套握手在 `McpSyncClient` 内部完成，不需要（也无法）在 `McpClientSession` 里手写。
+
+**服务端：McpServerSession 与握手状态机**
+
+
 
 - 服务端 (ServerSession) 如何“完成”协议设计
 
