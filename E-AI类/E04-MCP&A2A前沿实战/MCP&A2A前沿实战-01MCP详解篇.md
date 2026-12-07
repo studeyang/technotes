@@ -799,19 +799,35 @@ private void handle(McpSchema.JSONRPCMessage message) {
 
 初始化流程：Builder 构建客户端 → `client.initialize()` 发 `initialize` 请求 → 收到 `InitializeResult` 后发 `InitializedNotification` → 进入可用状态。这一整套握手在 `McpSyncClient` 内部完成，不需要（也无法）在 `McpClientSession` 里手写。
 
-**服务端：McpServerSession 与握手状态机**
+**服务端 (McpServerSession) 如何“完成”协议设计**
 
+`McpServerSession ` 比客户端多了日志级别过滤和一套三态状态机：
 
+```java
+// 官方源码声明的是 implements McpLoggableSession；
+// 而 McpLoggableSession extends McpSession，所以它本身就是一个 McpSession。
+public class McpServerSession implements McpLoggableSession {
+    private static final int STATE_UNINITIALIZED = 0;
+    private static final int STATE_INITIALIZING  = 1;
+    private static final int STATE_INITIALIZED   = 2;
+    private final AtomicInteger state = new AtomicInteger(STATE_UNINITIALIZED);
 
-- 服务端 (ServerSession) 如何“完成”协议设计
+    private final AtomicReference<McpSchema.ClientCapabilities> clientCapabilities = new AtomicReference<>();
+    private final AtomicReference<McpSchema.Implementation> clientInfo = new AtomicReference<>();
+    private final Sinks.One<McpAsyncServerExchange> exchangeSink = Sinks.one();
 
-在 ServerSession 中，协议的握手逻辑被内嵌在 \_received\_request 和 \_received\_notification 两个钩子里：首次碰到来自客户端的 InitializeRequest，服务器会将请求参数保存到 self.\_client\_params，随即利用 responder.respond(…) 返回包含服务端能力集、版本号和说明文字的 InitializeResult。
+    public void init(McpSchema.ClientCapabilities clientCapabilities,
+                     McpSchema.Implementation clientInfo) {
+        this.clientCapabilities.lazySet(clientCapabilities);
+        this.clientInfo.lazySet(clientInfo);
+    }
+}
+```
 
-- 从“通用”到“可用”的核心流程
+在 McpServerSession 中，握手流程是：
 
-在交互过程中，任何一方都只需像调用本地函数一样发起高层 API 调用。
-
-<img src="https://technotes.oss-cn-shenzhen.aliyuncs.com/2026/ae42e50c08b90095cc64c35c422d41b8.jpg" style="zoom: 25%;" />
+1. 收到 `McpSchema.METHOD_INITIALIZE`：状态置 `INITIALIZING`
+2. 收到 `McpSchema.METHOD_NOTIFICATION_INITIALIZED`：状态置 `INITIALIZED`
 
 # 07｜底层架构（下）：MCP协议传输层（Transport layer）详解
 
