@@ -831,9 +831,11 @@ public class McpServerSession implements McpLoggableSession {
 
 # 07｜底层架构（下）：MCP协议传输层（Transport layer）详解
 
+> 依据源码：`modelcontextprotocol/java-sdk v2.2.1-SNAPSHOT`
+
 这一课，我们将目光从“消息如何被打包” 转向“消息如何被传输”。因为真正的通信管道，是由传输层（Transport layer）来承载这些帧化后的 SessionMessage，将它们在进程或网络之间来回搬运。
 
-**MCP的传输方式 (Transport layer)**
+**MCP 的传输方式 (Transport layer)**
 
 MCP 支持多种传输方式以适配不同场景：
 
@@ -849,6 +851,27 @@ MCP 支持多种传输方式以适配不同场景：
 
 接下来，我们将一一拆解这些传输实现，看看它们分别如何把 SessionMessage 从一端安全、高效地运抵另一端。
 
+所有实现都落在这几个契约上：
+
+```java
+// 所有传输的根接口
+public interface McpTransport {
+    Mono<Void> closeGracefully();
+    Mono<Void> sendMessage(McpSchema.JSONRPCMessage message);
+    <T> T unmarshalFrom(Object data, TypeRef<T> typeRef);
+    default void close() { ... }
+}
+
+// 客户端传输：额外负责"注册入站处理器并连接"
+public interface McpClientTransport extends McpTransport {
+    Mono<Void> connect(Function<Mono<JSONRPCMessage>, Mono<JSONRPCMessage>> handler);
+    default void setExceptionHandler(Consumer<Throwable> handler) { }
+}
+
+// 服务端传输：只是一个标记接口，能力由 McpServerTransportProvider 提供
+public interface McpServerTransport extends McpTransport { }
+```
+
 **标准输入／输出（stdio）**
 
 在操作系统和 C 语言标准库的语境里，stdio（Standard I/O，标准输入／输出）指的是一组预定义的、用于进程与外界交换数据的“流”（stream）接口。每个运行中的进程在启动时都会自动打开三条标准流：
@@ -857,101 +880,193 @@ MCP 支持多种传输方式以适配不同场景：
 - stdout（标准输出）：文件描述符 1，默认将程序的正常输出写到终端或下游程序的输入中。
 - stderr（标准错误）：文件描述符 2，默认将错误信息写到终端，通常不与 stdout 混用，以便错误可以单独重定向或捕获。
 
-1、服务端的stdio实现
+在 C 语言中，这些流由 `<stdio.h>` 头文件提供高层次封装，开发者可以用 `fgets/fputs`、`scanf/printf`、`fprintf(stderr, …)` 读写它们，而不必直接操作底层文件描述符。
 
-在服务端里，stdio\_server() 作为一个异步上下文管理器，包装了系统的 sys.stdin 和 sys.stdout。
+从操作系统层面看，可以借助管道（pipe）将一个进程的 stdout 连接到另一个进程的 stdin，无需网络通信就能完成数据交换。例如在 Linux/Unix 下，`producer | consumer` 会把 producer 进程的 stdout 自动重定向到 consumer 的 stdin。
 
-进入上下文后，两个协程分别启动：一个不断从 stdin 读取整行文本、把每行当作 JSON 去反序列化成 JSONRPCMessage，再封装为 SessionMessage 发入 read\_stream；另一个从 write\_stream 中取出需要下发给客户端的 SessionMessage，序列化成 JSON 并逐行写到 stdout。
+在 MCP 里，利用 stdio 进行本地进程间通信，就是把 Host 的 stdout 通过管道接入工具进程的 stdin，同时把工具进程的 stdout 接到 Host 的 stdin，再用 JSON-RPC 消息格式在这两条流上来回读写。
 
-只要把这对 read\_stream，write\_stream 传给 Server.run(…)，服务端的 MCP 会话就能自动接收客户端的请求、发送响应和通知。
+1、服务端的 stdio 实现
 
-```python
-# 服务端：stdio_server 的核心实现
-@asynccontextmanager
-async def stdio_server(stdin=None, stdout=None):
-    # 包装 stdin/stdout 为 UTF-8 文本异步流
-    if not stdin:
-        stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8"))
-    if not stdout:
-        stdout = anyio.wrap_file(TextIOWrapper(sys.stdout.buffer, encoding="utf-8"))
+在服务端里，StdioServerTransportProvider 的构造函数绑定了 `InputStream` / `OutputStream`。`McpServer` 构建时会回调 `setSessionFactory(...)`，由 Provider 创建一条 `StdioMcpSessionTransport`，并调用 `initProcessing()` 启动读、写两个调度线程。
 
-    # 创建读写内存流
-    read_w, read = anyio.create_memory_object_stream(0)
-    write, write_r = anyio.create_memory_object_stream(0)
+进入处理状态后，两个线程分工如下：一个不断从 stdin 读取整行文本、把每行当作 JSON 反序列化成 `McpSchema.JSONRPCMessage`，再送入 `inboundSink`；另一个从 `outboundSink` 取出待下发的消息，序列化成 JSON 并逐行写到 stdout。
 
-    async def reader():
-        async with read_w:
-            async for line in stdin:
-                try:
-                    msg = types.JSONRPCMessage.model_validate_json(line)
-                except Exception as e:
-                    await read_w.send(e)
-                    continue
-                await read_w.send(SessionMessage(msg))
+```java
+public class StdioServerTransportProvider implements McpServerTransportProvider {
 
-    async def writer():
-        async with write_r:
-            async for session_msg in write_r:
-                json_str = session_msg.message.model_dump_json(by_alias=True, exclude_none=True)
-                await stdout.write(json_str + "\n")
-                await stdout.flush()
+    private final McpJsonMapper jsonMapper;
+    private final InputStream inputStream;
+    private final OutputStream outputStream;
+    private McpServerSession session;
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(reader)
-        tg.start_soon(writer)
-        yield read, write
+    // 默认绑定系统标准输入/输出
+    public StdioServerTransportProvider(McpJsonMapper jsonMapper) {
+        this(jsonMapper, System.in, System.out);
+    }
+
+    @Override
+    public void setSessionFactory(McpServerSession.Factory sessionFactory) {
+        var transport = new StdioMcpSessionTransport();   // 相当于创建一对 read/write 流
+        this.session = sessionFactory.create(transport);
+        transport.initProcessing();                        // 启动入站/出站线程
+    }
+
+    private class StdioMcpSessionTransport implements McpServerTransport {
+
+        private final Sinks.Many<McpSchema.JSONRPCMessage> inboundSink =
+                Sinks.many().unicast().onBackpressureBuffer();
+        private final Sinks.Many<McpSchema.JSONRPCMessage> outboundSink =
+                Sinks.many().unicast().onBackpressureBuffer();
+
+        private void initProcessing() {
+            handleIncomingMessages();     // inboundSink → session.handle(...)
+            startInboundProcessing();     // stdin → 反序列化 → inboundSink
+            startOutboundProcessing();    // outboundSink → 序列化 → stdout
+        }
+
+        private void handleIncomingMessages() {
+            inboundSink.asFlux()
+                    .flatMap(message -> session.handle(message))
+                    .subscribe();
+        }
+
+        private void startInboundProcessing() {
+            inboundScheduler.schedule(() -> {
+                try (var reader = new BufferedReader(
+                        new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while (!isClosing.get() && (line = readLine(reader, inputMaxSize)) != null) {
+                        // 一行一个 JSON-RPC 消息
+                        var message = McpSchema.deserializeJsonRpcMessage(jsonMapper, line);
+                        inboundSink.tryEmitNext(message);
+                    }
+                } catch (IOException e) {
+                    logIfNotClosing("Error reading from stdin", e);
+                }
+            });
+        }
+
+        private void startOutboundProcessing() {
+            outboundSink.asFlux()
+                    .publishOn(outboundScheduler)
+                    .subscribe(message -> {
+                        String json = jsonMapper.writeValueAsString(message);
+                        // 规范要求：消息以换行分隔，JSON 内部不得含裸换行
+                        json = json.replace("\r\n", "\\n")
+                                   .replace("\n", "\\n")
+                                   .replace("\r", "\\n");
+                        synchronized (outputStream) {
+                            outputStream.write(json.getBytes(StandardCharsets.UTF_8));
+                            outputStream.write('\n');
+                            outputStream.flush();
+                        }
+                    });
+        }
+    }
+}
 ```
 
-2、客户端的stdio实现
+2、客户端的 stdio 实现
 
-在客户端，stdio\_client() 则把被管理的工具进程作为子进程打开。
+在客户端，`StdioClientTransport` 在 `connect(handler)` 时用 `ProcessBuilder` 启动被管理的工具子进程，把命令、参数、环境变量拼好，`stderr` 单独开一条读取线程用于排错。
 
-它首先拼装好可执行命令和环境变量，然后用 AnyIO 的 open\_process 启动该进程。启动后同样创建了一对内存流：read\_stream 从子进程的 stdout 里读行、反序列化；write\_stream 往子进程的 stdin 写行、序列化。
+启动后同样建立两个 `Sinks`：入站从子进程 stdout 读行、反序列化；出站把消息序列化后写入子进程 stdin。`closeGracefully()` 会先完成 Sink、再 `process.destroy()` 并 `process.onExit()`，避免留下孤儿进程。。
 
-```python
-# 客户端：stdio_client 的核心实现
-@asynccontextmanager
-async def stdio_client(server_params, errlog=sys.stderr):
-    # 启动子进程并获取 stdin/stdout 句柄
-    process = await anyio.open_process(
-        [server_params.command, *server_params.args],
-        env=server_params.env or {},
-        stderr=errlog
-    )
+```java
+public class StdioClientTransport implements McpClientTransport {
 
-    # 创建读写内存流
-    read_w, read = anyio.create_memory_object_stream(0)
-    write, write_r = anyio.create_memory_object_stream(0)
+    private final ServerParameters params;
+    private final McpJsonMapper jsonMapper;
+    private final Sinks.Many<McpSchema.JSONRPCMessage> inboundSink =
+            Sinks.many().unicast().onBackpressureBuffer();
+    private final Sinks.Many<McpSchema.JSONRPCMessage> outboundSink =
+            Sinks.many().unicast().onBackpressureBuffer();
+    private Process process;
 
-    async def stdout_reader():
-        async with read_w:
-            buffer = ""
-            async for chunk in TextReceiveStream(process.stdout, encoding=server_params.encoding):
-                lines = (buffer + chunk).split("\n")
-                buffer = lines.pop()
-                for line in lines:
-                    try:
-                        msg = types.JSONRPCMessage.model_validate_json(line)
-                        await read_w.send(SessionMessage(msg))
-                    except Exception as e:
-                        await read_w.send(e)
+    @Override
+    public Mono<Void> connect(Function<Mono<JSONRPCMessage>, Mono<JSONRPCMessage>> handler) {
+        return Mono.fromRunnable(() -> {
+            handleIncomingMessages(handler);
 
-    async def stdin_writer():
-        async with write_r:
-            async for session_msg in write_r:
-                json_str = session_msg.message.model_dump_json(by_alias=True, exclude_none=True)
-                await process.stdin.send((json_str + "\n").encode(server_params.encoding))
+            // 1. 组装命令并启动子进程
+            List<String> command = new ArrayList<>();
+            command.add(params.getCommand());
+            command.addAll(params.getArgs());
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(stdout_reader)
-        tg.start_soon(stdin_writer)
-        try:
-            yield read, write
-        finally:
-            process.terminate()
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.environment().putAll(params.getEnv());     // 对应 Python 的 env=...
+            this.process = pb.start();
+
+            // 2. 三条线程：stdout 入站、stdin 出站、stderr 日志
+            startInboundProcessing();
+            startOutboundProcessing();
+            startErrorProcessing();
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    @Override
+    public Mono<Void> sendMessage(McpSchema.JSONRPCMessage message) {
+        outboundSink.emitNext(message,
+                Sinks.EmitFailureHandler.busyLooping(Duration.ofMillis(100)));
+        return Mono.empty();
+    }
+
+    private void startInboundProcessing() {
+        inboundScheduler.schedule(() -> {
+            try (var reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while (!isClosing && (line = readLine(reader, inputMaxSize)) != null) {
+                    var message = McpSchema.deserializeJsonRpcMessage(jsonMapper, line);
+                    inboundSink.tryEmitNext(message);
+                }
+            }
+        });
+    }
+
+    private void startOutboundProcessing() {
+        outboundSink.asFlux()
+                .publishOn(outboundScheduler)
+                .subscribe(message -> {
+                    String json = jsonMapper.writeValueAsString(message)
+                            .replace("\n", "\\n").replace("\r", "\\n");
+                    var os = process.getOutputStream();
+                    synchronized (os) {
+                        os.write(json.getBytes(StandardCharsets.UTF_8));
+                        os.write('\n');
+                        os.flush();
+                    }
+                });
+    }
+
+    private void startErrorProcessing() {
+        errorScheduler.schedule(() -> {
+            try (var reader = new BufferedReader(
+                    new InputStreamReader(process.getErrorStream()))) {
+                String line;
+                while (!isClosing && (line = reader.readLine()) != null) {
+                    stdErrHandler.accept(line);   // 默认打日志
+                }
+            }
+        });
+    }
+}
 ```
 
-**SSE传输**
+实际使用时通过 Builder 配置命令：
+
+```java
+ServerParameters params = ServerParameters.builder("npx")
+        .args("-y", "@modelcontextprotocol/server-everything")
+        .build();
+
+McpTransport transport = new StdioClientTransport(params, McpJsonDefaults.getMapper());
+```
+
+这种"读 stdout／写 stdin"的方式，对于同机启动、调试或在容器里一键运行本地插件尤其方便，不需要额外网络配置，也无需担心防火墙或证书问题。只要 Host 和 Server 都对接了这组流，所有 JSON-RPC 2.0 的请求、响应和通知就能在两端往返。
+
+**SSE 传输**
 
 Server-Sent Events（简称 SSE）是一种通过 HTTP 建立单向持久连接，让服务器可以不断地“推送”文本事件到浏览器或客户端的技术。
 
